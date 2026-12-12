@@ -1,0 +1,152 @@
+name: ROM measure (LineageOS 23.2 guacamole)
+
+"on":
+  workflow_dispatch:
+
+jobs:
+  measure:
+    name: Measure repo sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+
+    steps:
+      - name: Disk space before cleanup
+        run: df -h
+
+      - name: Maximize free disk space
+        run: |
+          set -euo pipefail
+          echo "Removing large preinstalled packages/images..."
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/.ghcup
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/local/share/powershell
+          sudo rm -rf /usr/local/share/chromium
+          sudo rm -rf /usr/local/lib/node_modules
+          sudo docker image prune -af || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          echo "Cleanup complete."
+
+      - name: Disk space after cleanup
+        run: df -h
+
+      - name: Install AOSP/LineageOS build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
+            libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
+            python3 python-is-python3
+          # Ubuntu 24.04 package name compatibility
+          if ! sudo apt-get install -y libncurses5-dev; then
+            sudo apt-get install -y libncurses-dev
+          fi
+
+      - name: Install repo tool
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/repo" version
+
+      - name: Initialize LineageOS manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/los"
+          cd "$HOME/los"
+          repo init -u https://github.com/LineageOS/android.git -b lineage-23.2 --depth=1
+
+      - name: Verify device repos and branches exist
+        run: |
+          set -euo pipefail
+          check_repo() {
+            local repo="$1"
+            local branch="$2"
+            echo "Checking ${repo} (${branch})..."
+            if ! git ls-remote --exit-code --heads "https://github.com/${repo}.git" "$branch" >/dev/null 2>&1; then
+              echo "ERROR: repo/branch not found: ${repo} ${branch}" >&2
+              exit 1
+            fi
+            echo "OK: ${repo} ${branch}"
+          }
+          check_repo "LineageOS/android_device_oneplus_guacamole" "lineage-23.2"
+          check_repo "LineageOS/android_device_oneplus_sm8150-common" "lineage-23.2"
+          check_repo "LineageOS/android_kernel_oneplus_sm8150" "lineage-23.2"
+          # NOTE: Task named proprietary_vendor_oneplus_sm8150, but the verified
+          # TheMuppets repos for guacamole on lineage-23.2 are the per-device and
+          # sm8150-common vendor repos below.
+          check_repo "TheMuppets/proprietary_vendor_oneplus_guacamole" "lineage-23.2"
+          check_repo "TheMuppets/proprietary_vendor_oneplus_sm8150-common" "lineage-23.2"
+
+      - name: Add local manifest for guacamole
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/los/.repo/local_manifests"
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<manifest>' \
+            '  <project name="LineageOS/android_device_oneplus_guacamole" path="device/oneplus/guacamole" remote="github" revision="lineage-23.2" />' \
+            '  <project name="LineageOS/android_device_oneplus_sm8150-common" path="device/oneplus/sm8150-common" remote="github" revision="lineage-23.2" />' \
+            '  <project name="LineageOS/android_kernel_oneplus_sm8150" path="kernel/oneplus/sm8150" remote="github" revision="lineage-23.2" />' \
+            '  <project name="TheMuppets/proprietary_vendor_oneplus_guacamole" path="vendor/oneplus/guacamole" remote="github" revision="lineage-23.2" />' \
+            '  <project name="TheMuppets/proprietary_vendor_oneplus_sm8150-common" path="vendor/oneplus/sm8150-common" remote="github" revision="lineage-23.2" />' \
+            '</manifest>' > "$HOME/los/.repo/local_manifests/guacamole.xml"
+          echo "Wrote $HOME/los/.repo/local_manifests/guacamole.xml"
+          cat "$HOME/los/.repo/local_manifests/guacamole.xml"
+
+      - name: Repo sync (timed)
+        id: sync
+        run: |
+          set -euo pipefail
+          cd "$HOME/los"
+          start_ts=$(date +%s)
+          /usr/bin/time -p repo sync -c -j4 --no-tags --no-clone-bundle --optimized-fetch --prune 2>&1 | tee "$HOME/repo-sync.log"
+          end_ts=$(date +%s)
+          elapsed=$((end_ts - start_ts))
+          echo "elapsed_seconds=${elapsed}" >> "$GITHUB_OUTPUT"
+          printf 'Sync elapsed: %s seconds (%s minutes)\n' "$elapsed" "$((elapsed / 60))"
+
+      - name: Measure disk usage and write summary
+        if: always()
+        env:
+          SYNC_ELAPSED_SECONDS: ${{ steps.sync.outputs.elapsed_seconds }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## ROM measurement (LineageOS 23.2, guacamole)"
+            echo
+            echo "### Disk usage (df -h)"
+            echo '```'
+            df -h
+            echo '```'
+            echo
+            echo "### Source tree size"
+            echo '```'
+            if [ -d "$HOME/los" ]; then
+              du -sh "$HOME/los" || true
+            else
+              echo "Source tree not found"
+            fi
+            echo '```'
+            echo
+            echo "### Sync time"
+            echo '```'
+            if [ -n "${SYNC_ELAPSED_SECONDS:-}" ]; then
+              printf '%s seconds (%s minutes)\n' "$SYNC_ELAPSED_SECONDS" "$((SYNC_ELAPSED_SECONDS / 60))"
+            else
+              echo "Sync did not complete (no timing recorded)."
+            fi
+            echo '```'
+            echo
+            echo "### Notes"
+            echo "- Measurement only: no build, no flashing, no device actions."
+            echo "- Local manifest uses verified TheMuppets vendor repos for guacamole + sm8150-common (lineage-23.2)."
+          } >> "$GITHUB_STEP_SUMMARY"
