@@ -8,30 +8,36 @@ jobs:
     name: Measure repo sync
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    env:
+      LOS_DIR: /home/runner/los
 
     steps:
       - name: Disk space before cleanup
         run: df -h
 
       - name: Maximize free disk space
-        run: |
-          set -euo pipefail
-          echo "Removing large preinstalled packages/images..."
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo rm -rf /usr/local/.ghcup
-          sudo rm -rf /usr/share/swift
-          sudo rm -rf /usr/local/share/powershell
-          sudo rm -rf /usr/local/share/chromium
-          sudo rm -rf /usr/local/lib/node_modules
-          sudo docker image prune -af || true
-          sudo apt-get clean
-          sudo rm -rf /var/lib/apt/lists/*
-          echo "Cleanup complete."
+        uses: easimon/maximize-build-space@v10
+        with:
+          build-mount-path: /home/runner/los
+          root-reserve-mb: '2048'
+          temp-reserve-mb: '1024'
+          swap-size-mb: '4096'
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
 
       - name: Disk space after cleanup
         run: df -h
+
+      - name: Prepare build mount
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$LOS_DIR"
+          sudo chown -R "$USER:$USER" "$LOS_DIR"
+          echo "LOS_DIR=$LOS_DIR"
+          df -h "$LOS_DIR"
 
       - name: Install AOSP/LineageOS build dependencies
         run: |
@@ -58,10 +64,9 @@ jobs:
           "$HOME/bin/repo" version
 
       - name: Initialize LineageOS manifest
+        working-directory: /home/runner/los
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/los"
-          cd "$HOME/los"
           repo init -u https://github.com/LineageOS/android.git -b lineage-23.2 --depth=1
 
       - name: Verify device repos and branches exist
@@ -80,16 +85,15 @@ jobs:
           check_repo "LineageOS/android_device_oneplus_guacamole" "lineage-23.2"
           check_repo "LineageOS/android_device_oneplus_sm8150-common" "lineage-23.2"
           check_repo "LineageOS/android_kernel_oneplus_sm8150" "lineage-23.2"
-          # NOTE: Task named proprietary_vendor_oneplus_sm8150, but the verified
-          # TheMuppets repos for guacamole on lineage-23.2 are the per-device and
-          # sm8150-common vendor repos below.
+          # Verified TheMuppets repos for guacamole (sm8150) on lineage-23.2.
           check_repo "TheMuppets/proprietary_vendor_oneplus_guacamole" "lineage-23.2"
           check_repo "TheMuppets/proprietary_vendor_oneplus_sm8150-common" "lineage-23.2"
 
       - name: Add local manifest for guacamole
+        working-directory: /home/runner/los
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/los/.repo/local_manifests"
+          mkdir -p .repo/local_manifests
           printf '%s\n' \
             '<?xml version="1.0" encoding="UTF-8"?>' \
             '<manifest>' \
@@ -98,21 +102,43 @@ jobs:
             '  <project name="LineageOS/android_kernel_oneplus_sm8150" path="kernel/oneplus/sm8150" remote="github" revision="lineage-23.2" />' \
             '  <project name="TheMuppets/proprietary_vendor_oneplus_guacamole" path="vendor/oneplus/guacamole" remote="github" revision="lineage-23.2" />' \
             '  <project name="TheMuppets/proprietary_vendor_oneplus_sm8150-common" path="vendor/oneplus/sm8150-common" remote="github" revision="lineage-23.2" />' \
-            '</manifest>' > "$HOME/los/.repo/local_manifests/guacamole.xml"
-          echo "Wrote $HOME/los/.repo/local_manifests/guacamole.xml"
-          cat "$HOME/los/.repo/local_manifests/guacamole.xml"
+            '</manifest>' > .repo/local_manifests/guacamole.xml
+          echo "Wrote .repo/local_manifests/guacamole.xml"
+          cat .repo/local_manifests/guacamole.xml
 
       - name: Repo sync (timed)
         id: sync
+        working-directory: /home/runner/los
         run: |
           set -euo pipefail
-          cd "$HOME/los"
+          monitor_disk() {
+            while true; do
+              echo "=== DISK MONITOR $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              df -h /home/runner/los || true
+              used_kb=$(df --output=used /home/runner/los | tail -1 | tr -d ' ')
+              if [ -n "$used_kb" ]; then
+                awk "BEGIN {printf \"Used: %.2f GB\\n\", ${used_kb}/1024/1024}"
+              fi
+              sleep 60
+            done
+          }
+          monitor_disk &
+          MONITOR_PID=$!
+          cleanup_monitor() {
+            kill "$MONITOR_PID" 2>/dev/null || true
+            wait "$MONITOR_PID" 2>/dev/null || true
+          }
+          trap cleanup_monitor EXIT
+
           start_ts=$(date +%s)
           /usr/bin/time -p repo sync -c -j4 --no-tags --no-clone-bundle --optimized-fetch --prune 2>&1 | tee "$HOME/repo-sync.log"
           end_ts=$(date +%s)
           elapsed=$((end_ts - start_ts))
           echo "elapsed_seconds=${elapsed}" >> "$GITHUB_OUTPUT"
           printf 'Sync elapsed: %s seconds (%s minutes)\n' "$elapsed" "$((elapsed / 60))"
+
+          cleanup_monitor
+          trap - EXIT
 
       - name: Measure disk usage and write summary
         if: always()
@@ -128,12 +154,17 @@ jobs:
             df -h
             echo '```'
             echo
+            echo "### Disk usage (build mount)"
+            echo '```'
+            df -h /home/runner/los || true
+            echo '```'
+            echo
             echo "### Source tree size"
             echo '```'
-            if [ -d "$HOME/los" ]; then
-              du -sh "$HOME/los" || true
+            if [ -d "/home/runner/los/.repo" ]; then
+              du -sh /home/runner/los || true
             else
-              echo "Source tree not found"
+              echo "Source tree not found at /home/runner/los"
             fi
             echo '```'
             echo
@@ -148,5 +179,6 @@ jobs:
             echo
             echo "### Notes"
             echo "- Measurement only: no build, no flashing, no device actions."
+            echo "- Build/sync path: /home/runner/los (maximized build mount)."
             echo "- Local manifest uses verified TheMuppets vendor repos for guacamole + sm8150-common (lineage-23.2)."
           } >> "$GITHUB_STEP_SUMMARY"
